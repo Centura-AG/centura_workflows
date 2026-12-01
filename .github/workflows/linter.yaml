@@ -21,6 +21,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-linter-${{ github.repository }}-${{ github.event.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linter:
     name: 'Frappe Linter'
