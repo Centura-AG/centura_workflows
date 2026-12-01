@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-docs-${{ github.repository }}-${{ github.event.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   docs:
     name: 'Customer Docs'

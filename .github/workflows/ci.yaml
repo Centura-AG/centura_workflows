@@ -87,6 +87,21 @@ on:
         required: false
         type: number
         default: 60
+      fail_fast:
+        description: >-
+          Cancel the remaining test shards as soon as one shard fails. The PR
+          needs another push anyway, so the other shards only burn runner minutes.
+        required: false
+        type: boolean
+        default: true
+      skip_draft:
+        description: >-
+          Skip the test jobs while the pull request is a draft. The caller must
+          also listen to ready_for_review (types: [opened, synchronize, reopened,
+          ready_for_review]), otherwise marking the PR ready starts no test run.
+        required: false
+        type: boolean
+        default: false
       coverage:
         description: >-
           Collect Python coverage during the test run and evaluate it in a
@@ -140,11 +155,14 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       has_tests: ${{ steps.check_tests.outputs.has_tests }}
+      code_changed: ${{ steps.check_changes.outputs.code_changed }}
       shards: ${{ steps.plan_shards.outputs.shards }}
 
     steps:
       - name: Clone
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
 
       - name: Setup Python
         uses: actions/setup-python@v6
@@ -168,6 +186,31 @@ jobs:
             echo "has_tests=false" >> "$GITHUB_OUTPUT"
             echo "No tests found, skipping test run"
           fi
+
+      # On pull_request the checkout is the merge commit, so HEAD^1 is the base
+      # branch head and the diff is exactly what the PR changes.
+      - name: Check for code changes
+        id: check_changes
+        run: |
+          python3 - <<'EOF'
+          import fnmatch, os, subprocess
+
+          code_changed = True
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              diff = subprocess.run(
+                  ["git", "diff", "--name-only", "HEAD^1", "HEAD"], capture_output=True, text=True
+              )
+              files = diff.stdout.split()
+              non_code = ["*.md", "client_docs/*", "docs/*", ".planning/*", ".claude/*", "LICENSE*"]
+              if diff.returncode == 0 and files and all(
+                  any(fnmatch.fnmatch(path, pattern) for pattern in non_code) for path in files
+              ):
+                  code_changed = False
+                  print("Only docs/planning files changed, skipping test run:")
+                  print("\n".join(files))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"code_changed={str(code_changed).lower()}\n")
+          EOF
 
       - name: Plan test shards
         id: plan_shards
@@ -219,11 +262,14 @@ jobs:
   tests:
     name: Python Unit Tests${{ matrix.shard.name && format(' ({0})', matrix.shard.name) || '' }}
     needs: checks
-    if: needs.checks.outputs.has_tests == 'true'
+    if: >-
+      needs.checks.outputs.has_tests == 'true'
+      && needs.checks.outputs.code_changed == 'true'
+      && !(inputs.skip_draft && github.event.pull_request.draft)
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout_minutes }}
     strategy:
-      fail-fast: false
+      fail-fast: ${{ inputs.fail_fast }}
       matrix:
         shard: ${{ fromJSON(needs.checks.outputs.shards) }}
     env:

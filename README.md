@@ -17,6 +17,28 @@ An `additional_apps` entry is `org/repo` or `org/repo@ref`. Without `@ref` the a
 
 `apt_packages` is a space-separated list of extra apt packages the app's tests need on the runner, for example `poppler-utils tesseract-ocr`. They are installed on every run, also when the bench cache is restored.
 
+### Runner minutes
+
+Every push to a pull request re-runs the whole suite, so the workflow cuts runs where it can:
+
+- A newer push to the same PR cancels the running jobs (`concurrency`, also in `linter.yaml` and `docs.yaml`).
+- The test jobs are skipped when the PR only changes `*.md`, `client_docs/`, `docs/`, `.planning/`, `.claude/` or `LICENSE*` files. `Sanity Checks` still runs.
+- `fail_fast` (boolean, default `true`): the first failing test shard cancels the other shards. Set `false` to see every shard's failures in one run.
+- `skip_draft` (boolean, default `false`): no test jobs while the PR is a draft. The caller must then also trigger on `ready_for_review`, otherwise marking the PR ready starts no test run:
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+jobs:
+  ci:
+    uses: Centura-AG/centura_workflows/.github/workflows/ci.yaml@develop
+    with:
+      app_path: ${{ github.event.repository.name }}
+      skip_draft: true
+```
+
 Besides the bench inputs (`frappe_branch`, `install_apps`, `additional_apps`, ...) it has these coverage inputs:
 
 | Name | Type | Default | Meaning |
