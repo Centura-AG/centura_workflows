@@ -76,8 +76,8 @@ on:
         description: >-
           Path of a JSON file in the app repo that splits the test run into
           parallel jobs: {"shards": [{"name": "...", "modules": [...]}],
-          "exclude": [...], "rest": N}. Each named shard runs its modules, one
-          run-tests call per module. Every other test module that is not in
+          "exclude": [...], "rest": N}. Each named shard runs its modules in
+          one test process. Every other test module that is not in
           "exclude" runs in N «rest» shards. Empty runs the whole app in one job.
         required: false
         type: string
@@ -606,25 +606,24 @@ jobs:
             bench --site test_site run-tests --app ${{ inputs.app_path }} $COVERAGE_FLAG
             exit
           fi
-          STATUS=0
-          SKIP=
-          INDEX=0
-          for module in $MODULES; do
-            echo "::group::$module"
-            bench --site test_site run-tests --app ${{ inputs.app_path }} --module "$module" $SKIP $COVERAGE_FLAG || STATUS=1
-            echo "::endgroup::"
-            SKIP=--skip-before-tests
-            INDEX=$((INDEX + 1))
-            if [ -f sites/.coverage ]; then
-              mv sites/.coverage "sites/.coverage.part$INDEX"
-            fi
-          done
-          if ls sites/.coverage.part* > /dev/null 2>&1; then
-            env/bin/coverage combine --data-file sites/.coverage sites/.coverage.part*
-          fi
-          exit "$STATUS"
+          # run-tests takes one --module; one process for the whole shard saves
+          # the start-up and before_tests of every further module.
+          cd sites
+          ../env/bin/python - <<'RUN_SHARD_EOF'
+          import os
+
+          import frappe
+          from frappe.commands.testing import main
+          from frappe.coverage import CodeCoverage
+
+          app = os.environ["APP"]
+          with CodeCoverage(bool(os.environ["COVERAGE_FLAG"]), app):
+              frappe.init("test_site")
+              main("test_site", app, module=os.environ["MODULES"].split())
+          RUN_SHARD_EOF
         env:
           TYPE: server
+          APP: ${{ inputs.app_path }}
           COVERAGE_FLAG: ${{ inputs.coverage && '--coverage' || '' }}
           MODULES: ${{ join(matrix.shard.modules, ' ') }}
 
