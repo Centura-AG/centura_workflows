@@ -56,12 +56,14 @@ on:
       use_bench_cache:
         description: >-
           Cache the built bench (clones, venv, assets) and a dump of the test-site
-          database for a week and restore them on subsequent runs. Biggest win for
-          repos that install erpnext/hrms. The BENCH_CACHE_VERSION repository
-          variable busts the cache manually.
+          database with the stack apps installed, keyed on the exact frappe,
+          payments, erpnext and hrms commits, and restore them instead of
+          rebuilding. With more than one test shard a "Build bench" job builds
+          it once for all shards. The BENCH_CACHE_VERSION repository variable
+          busts the cache manually.
         required: false
         type: boolean
-        default: false
+        default: true
       helper_repo:
         description: 'Repository containing helper scripts (format: org/repo)'
         required: false
@@ -76,8 +78,8 @@ on:
         description: >-
           Path of a JSON file in the app repo that splits the test run into
           parallel jobs: {"shards": [{"name": "...", "modules": [...]}],
-          "exclude": [...], "rest": N}. Each named shard runs its modules, one
-          run-tests call per module. Every other test module that is not in
+          "exclude": [...], "rest": N}. Each named shard runs its modules in
+          one test process. Every other test module that is not in
           "exclude" runs in N «rest» shards. Empty runs the whole app in one job.
         required: false
         type: string
@@ -157,6 +159,9 @@ jobs:
       has_tests: ${{ steps.check_tests.outputs.has_tests }}
       code_changed: ${{ steps.check_changes.outputs.code_changed }}
       shards: ${{ steps.plan_shards.outputs.shards }}
+      prebuild: ${{ steps.plan_shards.outputs.prebuild }}
+      bench_key: ${{ steps.upstream.outputs.key }}
+      upstream_shas: ${{ steps.upstream.outputs.shas }}
 
     steps:
       - name: Clone
@@ -212,11 +217,46 @@ jobs:
               output.write(f"code_changed={str(code_changed).lower()}\n")
           EOF
 
+      - name: Resolve upstream commits
+        id: upstream
+        if: inputs.use_bench_cache
+        env:
+          FRAPPE_BRANCH: ${{ inputs.frappe_branch }}
+          ERPNEXT_BRANCH: ${{ inputs.erpnext_branch }}
+          HRMS_BRANCH: ${{ inputs.hrms_branch }}
+          INSTALL_APPS: ${{ inputs.install_apps }}
+          NODE_VERSION: ${{ inputs.node_version }}
+          BENCH_CACHE_VERSION: ${{ vars.BENCH_CACHE_VERSION }}
+        run: |
+          base=${GITHUB_BASE_REF:-${GITHUB_REF##*/}}
+          frappe=${FRAPPE_BRANCH:-$base}
+          stack="frappe@$frappe"
+          case " ${INSTALL_APPS:-erpnext hrms} " in
+            *" hrms "*) stack="$stack payments@$frappe erpnext@${ERPNEXT_BRANCH:-$base} hrms@${HRMS_BRANCH:-$base}" ;;
+            *" erpnext "*) stack="$stack payments@$frappe erpnext@${ERPNEXT_BRANCH:-$base}" ;;
+          esac
+          key="bench-v${BENCH_CACHE_VERSION:-1}-${RUNNER_OS}-node${NODE_VERSION}-$(date +%G-%V)"
+          shas=""
+          for entry in $stack; do
+            app=${entry%%@*}
+            sha=$(git ls-remote --exit-code --heads "https://github.com/frappe/$app" "refs/heads/${entry#*@}" | cut -f1)
+            if [ -z "$sha" ]; then
+              echo "::warning::No commit found for frappe/$entry, bench cache disabled for this run"
+              exit 0
+            fi
+            key="$key-$app-${sha:0:12}"
+            shas="$shas $app=$sha"
+          done
+          echo "Stack commits:$shas"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "shas=${shas# }" >> "$GITHUB_OUTPUT"
+
       - name: Plan test shards
         id: plan_shards
         env:
           SHARDS_FILE: ${{ inputs.test_shards }}
           APP: ${{ inputs.app_path }}
+          BENCH_KEY: ${{ steps.upstream.outputs.key }}
         run: |
           python3 - <<'EOF'
           import json, os, pathlib, sys
@@ -255,15 +295,21 @@ jobs:
               ]
               for shard in shards:
                   print(f"{shard['name']}: {len(shard['modules'])} modules")
+          prebuild = bool(os.environ["BENCH_KEY"]) and len(shards) > 1
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"shards={json.dumps(shards)}\n")
+              output.write(f"prebuild={str(prebuild).lower()}\n")
           EOF
 
   tests:
     name: Python Unit Tests${{ matrix.shard.name && format(' ({0})', matrix.shard.name) || '' }}
-    needs: checks
+    needs: [checks, bench]
+    # Runs also when "Build bench" is skipped or failed; a failed build then
+    # fails here too instead of leaving a skipped (green) check.
     if: >-
-      needs.checks.outputs.has_tests == 'true'
+      !cancelled()
+      && needs.checks.result == 'success'
+      && needs.checks.outputs.has_tests == 'true'
       && needs.checks.outputs.code_changed == 'true'
       && !(inputs.skip_draft && github.event.pull_request.draft)
     runs-on: ubuntu-latest
@@ -275,7 +321,7 @@ jobs:
     env:
       NODE_ENV: 'production'
 
-    services:
+    services: &services
       mysql:
         image: mariadb:11.8
         env:
@@ -285,22 +331,26 @@ jobs:
         options: --health-cmd="mariadb-admin ping" --health-interval=5s --health-timeout=2s --health-retries=3
 
     steps:
-      - name: Clone
+      - &clone
+        name: Clone
         uses: actions/checkout@v6
 
-      - name: Setup Python
+      - &setup-python
+        name: Setup Python
         uses: actions/setup-python@v6
         id: setup-python
         with:
           python-version: ${{ inputs.python_version }}
 
-      - name: Setup Node
+      - &setup-node
+        name: Setup Node
         uses: actions/setup-node@v6
         with:
           node-version: ${{ inputs.node_version }}
           check-latest: true
 
-      - name: Add to Hosts
+      - &hosts
+        name: Add to Hosts
         run: echo "127.0.0.1 test_site" | sudo tee -a /etc/hosts
 
       - name: Get GitHub App token for private repos
@@ -312,7 +362,8 @@ jobs:
           private-key: ${{ secrets.CENTURA_TAGGER_APP_PK }}
           owner: ${{ github.repository_owner }}
 
-      - name: Write helper scripts
+      - &helper-scripts
+        name: Write helper scripts
         run: |
           mkdir -p ${GITHUB_WORKSPACE}/.github/helper/
           if [ -n "${{ inputs.helper_branch }}" ]; then
@@ -416,10 +467,23 @@ jobs:
               BENCH_CACHE_HIT=""
           fi
 
+          # bench build runs for frappe only, so the other apps have no MO files yet.
+          compile_translations() {
+              while read -r app || [ -n "$app" ]; do
+                  if [ -d "apps/$app/$app/locale" ]; then
+                      bench compile-po-to-mo --app "$app"
+                  fi
+              done < sites/apps.txt
+          }
+
           if [ "$BENCH_CACHE_HIT" = "true" ]; then
               echo "Bench cache hit - restoring test site from dump"
               cd ~/frappe-bench || exit
 
+              # Frappe created its DB user for the client host it saw at build time.
+              db_user=$(jq -r '.db_user // .db_name' sites/test_site/site_config.json)
+              db_password=$(jq -r '.db_password' sites/test_site/site_config.json)
+              mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "CREATE USER IF NOT EXISTS '${db_user}'@'%' IDENTIFIED BY '${db_password}'; GRANT ALL PRIVILEGES ON \`test_frappe\`.* TO '${db_user}'@'%'; FLUSH PRIVILEGES"
               gunzip -c site_dump.sql.gz | mariadb --host 127.0.0.1 --port 3306 -u root -proot test_frappe
 
               get_additional_apps
@@ -456,9 +520,10 @@ jobs:
                   YARN_IGNORE_SCRIPTS=true bench get-app --skip-assets "https://github.com/frappe/hrms" --branch "$hrmsbranch"
               fi
 
-              get_additional_apps
-
-              bench get-app "$APP_NAME" "${GITHUB_WORKSPACE}"
+              if [ "$BENCH_ONLY" != "true" ]; then
+                  get_additional_apps
+                  bench get-app "$APP_NAME" "${GITHUB_WORKSPACE}"
+              fi
 
               bench setup requirements --dev
 
@@ -481,6 +546,14 @@ jobs:
                   echo "Dumping test site database for bench cache"
                   mariadb-dump --host 127.0.0.1 --port 3306 -u root -proot --single-transaction --quick --default-character-set=utf8mb4 test_frappe | gzip > site_dump.sql.gz
               fi
+
+              if [ "$BENCH_ONLY" = "true" ]; then
+                  compile_translations
+                  # Nothing may write into the bench while the cache step archives it.
+                  pkill -f "honcho start" || true
+                  sleep 3
+                  exit 0
+              fi
           fi
 
           bench --verbose --site test_site install-app "$APP_NAME"
@@ -492,12 +565,7 @@ jobs:
               done
           fi
 
-          # bench build runs for frappe only, so the other apps have no MO files yet.
-          while read -r app || [ -n "$app" ]; do
-              if [ -d "apps/$app/$app/locale" ]; then
-                  bench compile-po-to-mo --app "$app"
-              fi
-          done < sites/apps.txt
+          compile_translations
           INSTALL_SH_EOF
           cat > ${GITHUB_WORKSPACE}/.github/helper/site_config.json <<'SITE_CONFIG_EOF'
           {
@@ -520,11 +588,13 @@ jobs:
           fi
           chmod +x ${GITHUB_WORKSPACE}/.github/helper/install.sh
 
-      - name: Compute cache week
+      - &cache-week
+        name: Compute cache week
         id: cache-week
         run: echo "week=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache uv
+      - &cache-uv
+        name: Cache uv
         uses: actions/cache@v4
         with:
           path: ~/.cache/uv
@@ -533,37 +603,43 @@ jobs:
             ${{ runner.os }}-uv-${{ steps.cache-week.outputs.week }}-
             ${{ runner.os }}-uv-
 
+      # The yarn cache (about 2 GB) is only worth its quota without the bench cache.
       - name: Get yarn cache directory path
         id: yarn-cache-dir-path
+        if: needs.checks.outputs.bench_key == ''
         run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v4
         id: yarn-cache
+        if: needs.checks.outputs.bench_key == ''
         with:
           path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
           key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
           restore-keys: |
             ${{ runner.os }}-yarn-
 
-      - name: Compute bench cache key
+      # Exact python version: the venv symlinks into the hostedtoolcache.
+      - &bench-key
+        name: Compute bench cache key
         id: bench-key
-        if: inputs.use_bench_cache
-        run: |
-          apps_slug=$(echo "${INSTALL_APPS:-none}" | tr -cs 'a-zA-Z0-9' '-')
-          echo "key=bench-v${BENCH_CACHE_VERSION:-1}-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-node${{ inputs.node_version }}-${{ inputs.frappe_branch }}-${{ inputs.erpnext_branch }}-${{ inputs.hrms_branch }}-${apps_slug}-${{ steps.cache-week.outputs.week }}" >> "$GITHUB_OUTPUT"
+        if: needs.checks.outputs.bench_key != ''
         env:
-          BENCH_CACHE_VERSION: ${{ vars.BENCH_CACHE_VERSION }}
-          INSTALL_APPS: ${{ inputs.install_apps }}
+          BASE_KEY: ${{ needs.checks.outputs.bench_key }}
+          PYTHON_VERSION: ${{ steps.setup-python.outputs.python-version }}
+        run: |
+          scripts=$(cat "${GITHUB_WORKSPACE}"/.github/helper/install.sh "${GITHUB_WORKSPACE}"/.github/helper/site_config.json | sha256sum | cut -c1-12)
+          echo "key=${BASE_KEY}-py${PYTHON_VERSION}-scripts-${scripts}" >> "$GITHUB_OUTPUT"
 
       - name: Restore bench cache
         id: bench-cache
-        if: inputs.use_bench_cache
+        if: steps.bench-key.outputs.key != ''
         uses: actions/cache/restore@v4
         with:
           path: ~/frappe-bench
           key: ${{ steps.bench-key.outputs.key }}
 
       - name: Install
+        id: install
         run: |
           bash ${GITHUB_WORKSPACE}/.github/helper/install.sh
         env:
@@ -575,18 +651,40 @@ jobs:
           ADDITIONAL_APPS: ${{ inputs.additional_apps }}
           APT_PACKAGES: ${{ inputs.apt_packages }}
           ACCESS_TOKEN: ${{ steps.app-token.outputs.token }}
-          USE_BENCH_CACHE: ${{ inputs.use_bench_cache }}
+          USE_BENCH_CACHE: ${{ steps.bench-key.outputs.key != '' }}
           BENCH_CACHE_HIT: ${{ steps.bench-cache.outputs.cache-hit }}
 
       # Keeps only the source distributions that are expensive to rebuild, so a
       # week's entry is not seeded with the previous week's full content.
-      - name: Prune uv cache
+      - &prune-uv
+        name: Prune uv cache
         if: always()
         continue-on-error: true
         run: uv cache prune --ci || true
 
-      - name: Save bench cache
-        if: inputs.use_bench_cache && steps.bench-cache.outputs.cache-hit != 'true'
+      # An upstream push between "Resolve upstream commits" and the clone would
+      # store a newer stack under the older commits' key.
+      - &verify-bench
+        name: Check bench against cache key
+        id: verify-bench
+        if: steps.install.outcome == 'success' && steps.bench-key.outputs.key != '' && steps.bench-cache.outputs.cache-hit != 'true'
+        env:
+          UPSTREAM_SHAS: ${{ needs.checks.outputs.upstream_shas }}
+        run: |
+          for pair in $UPSTREAM_SHAS; do
+            app=${pair%%=*}
+            have=$(git -C ~/frappe-bench/apps/"$app" rev-parse HEAD)
+            if [ "$have" != "${pair#*=}" ]; then
+              echo "::notice::$app is at $have, not ${pair#*=}; bench cache not saved"
+              echo "ok=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - &save-bench
+        name: Save bench cache
+        if: steps.verify-bench.outputs.ok == 'true'
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
@@ -606,25 +704,54 @@ jobs:
             bench --site test_site run-tests --app ${{ inputs.app_path }} $COVERAGE_FLAG
             exit
           fi
-          STATUS=0
-          SKIP=
-          INDEX=0
-          for module in $MODULES; do
-            echo "::group::$module"
-            bench --site test_site run-tests --app ${{ inputs.app_path }} --module "$module" $SKIP $COVERAGE_FLAG || STATUS=1
-            echo "::endgroup::"
-            SKIP=--skip-before-tests
-            INDEX=$((INDEX + 1))
-            if [ -f sites/.coverage ]; then
-              mv sites/.coverage "sites/.coverage.part$INDEX"
-            fi
-          done
-          if ls sites/.coverage.part* > /dev/null 2>&1; then
-            env/bin/coverage combine --data-file sites/.coverage sites/.coverage.part*
-          fi
-          exit "$STATUS"
+          # run-tests takes one --module; one process for the whole shard saves
+          # the start-up and before_tests of every further module.
+          echo "::group::Shard modules"
+          printf '%s\n' $MODULES
+          echo "::endgroup::"
+          cd sites
+          ../env/bin/python - <<'RUN_SHARD_EOF'
+          import os
+          import sys
+
+          import frappe
+          import frappe.testing
+          from frappe.commands.testing import main
+          from frappe.coverage import CodeCoverage
+          from frappe.testing.discovery import TestRunnerError
+
+          site = "test_site"
+          app = os.environ["APP"]
+          broken = []
+          discover = frappe.testing.discover_module_tests
+
+
+          def discover_each(modules, runner, app):
+              # Frappe stops at the first module that fails to import; run the rest.
+              for module in modules:
+                  try:
+                      discover([module], runner, app)
+                  except TestRunnerError as e:
+                      broken.append(module)
+                      print(f"::error title=Test module not loaded::{module}: {e.__cause__ or e}")
+              return runner
+
+
+          frappe.testing.discover_module_tests = discover_each
+          status = 0
+          with CodeCoverage(bool(os.environ["COVERAGE_FLAG"]), app):
+              frappe.init(site)
+              try:
+                  main(site, app, module=os.environ["MODULES"].split())
+              except SystemExit as e:
+                  status = e.code or 0
+          if broken:
+              print(f"Not loaded: {' '.join(broken)}")
+          sys.exit(status or (1 if broken else 0))
+          RUN_SHARD_EOF
         env:
           TYPE: server
+          APP: ${{ inputs.app_path }}
           COVERAGE_FLAG: ${{ inputs.coverage && '--coverage' || '' }}
           MODULES: ${{ join(matrix.shard.modules, ' ') }}
 
@@ -658,6 +785,58 @@ jobs:
           path: coverage-data/
           if-no-files-found: ignore
           retention-days: 7
+
+  # Builds the stack bench and site dump once, so that the test shards restore
+  # it instead of each building its own.
+  bench:
+    name: Build bench
+    needs: checks
+    if: >-
+      needs.checks.outputs.prebuild == 'true'
+      && needs.checks.outputs.has_tests == 'true'
+      && needs.checks.outputs.code_changed == 'true'
+      && !(inputs.skip_draft && github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NODE_ENV: 'production'
+
+    services: *services
+
+    steps:
+      - *clone
+      - *setup-python
+      - *setup-node
+      - *hosts
+      - *helper-scripts
+      - *cache-week
+      - *bench-key
+
+      - name: Look up bench cache
+        id: bench-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/frappe-bench
+          key: ${{ steps.bench-key.outputs.key }}
+          lookup-only: true
+
+      - *cache-uv
+
+      - name: Install
+        id: install
+        if: steps.bench-cache.outputs.cache-hit != 'true'
+        run: bash "${GITHUB_WORKSPACE}/.github/helper/install.sh"
+        env:
+          FRAPPE_BRANCH: ${{ inputs.frappe_branch }}
+          ERPNEXT_BRANCH: ${{ inputs.erpnext_branch }}
+          HRMS_BRANCH: ${{ inputs.hrms_branch }}
+          INSTALL_APPS: ${{ inputs.install_apps }}
+          USE_BENCH_CACHE: 'true'
+          BENCH_ONLY: 'true'
+
+      - *prune-uv
+      - *verify-bench
+      - *save-bench
 
   coverage:
     name: Coverage
