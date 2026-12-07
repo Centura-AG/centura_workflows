@@ -608,18 +608,48 @@ jobs:
           fi
           # run-tests takes one --module; one process for the whole shard saves
           # the start-up and before_tests of every further module.
+          echo "::group::Shard modules"
+          printf '%s\n' $MODULES
+          echo "::endgroup::"
           cd sites
           ../env/bin/python - <<'RUN_SHARD_EOF'
           import os
+          import sys
 
           import frappe
+          import frappe.testing
           from frappe.commands.testing import main
           from frappe.coverage import CodeCoverage
+          from frappe.testing.discovery import TestRunnerError
 
+          site = "test_site"
           app = os.environ["APP"]
+          broken = []
+          discover = frappe.testing.discover_module_tests
+
+
+          def discover_each(modules, runner, app):
+              # Frappe stops at the first module that fails to import; run the rest.
+              for module in modules:
+                  try:
+                      discover([module], runner, app)
+                  except TestRunnerError as e:
+                      broken.append(module)
+                      print(f"::error title=Test module not loaded::{module}: {e.__cause__ or e}")
+              return runner
+
+
+          frappe.testing.discover_module_tests = discover_each
+          status = 0
           with CodeCoverage(bool(os.environ["COVERAGE_FLAG"]), app):
-              frappe.init("test_site")
-              main("test_site", app, module=os.environ["MODULES"].split())
+              frappe.init(site)
+              try:
+                  main(site, app, module=os.environ["MODULES"].split())
+              except SystemExit as e:
+                  status = e.code or 0
+          if broken:
+              print(f"Not loaded: {' '.join(broken)}")
+          sys.exit(status or (1 if broken else 0))
           RUN_SHARD_EOF
         env:
           TYPE: server

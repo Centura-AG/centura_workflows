@@ -23,6 +23,7 @@ Every push to a pull request re-runs the whole suite, so the workflow cuts runs 
 
 - A newer push to the same PR cancels the running jobs (`concurrency`, also in `linter.yaml` and `docs.yaml`).
 - The test jobs are skipped when the PR only changes `*.md`, `client_docs/`, `docs/`, `.planning/`, `.claude/` or `LICENSE*` files. `Sanity Checks` still runs.
+- `test_shards` (path of a JSON file in the app repo, default empty): splits the suite into parallel jobs. Each shard runs all its modules in one Python process instead of one `bench run-tests --module` per module, which saves the start-up and `before_tests` of every further module. Needs Frappe version-16 or later. In one process, tests run category by category (all unit tests of the shard, then all integration tests), and state a module leaves behind (patches, `frappe.flags`, caches) reaches the modules after it, so tests must clean up after themselves. A module that fails to import gets an error annotation and fails the shard; the other modules still run. Coverage is written once at the end of the shard, so a shard that hits the timeout reports none.
 - `fail_fast` (boolean, default `true`): the first failing test shard cancels the other shards. Set `false` to see every shard's failures in one run.
 - `skip_draft` (boolean, default `false`): no test jobs while the PR is a draft. The caller must then also trigger on `ready_for_review`, otherwise marking the PR ready starts no test run:
 
@@ -43,7 +44,7 @@ Besides the bench inputs (`frappe_branch`, `install_apps`, `additional_apps`, ..
 
 | Name | Type | Default | Meaning |
 |---|---|---|---|
-| `coverage` | boolean | `true` | Run `bench run-tests --coverage` in the test job and evaluate the result in a separate `Coverage` job: total and per-file Python coverage in the job summary, patch coverage of the PR with [diff-cover](https://github.com/Bachmann1234/diff_cover), `coverage.xml` + `diff-cover.md/json` as artifact `coverage-<app>` (30 days). |
+| `coverage` | boolean | `true` | Measure coverage in the test job (`bench run-tests --coverage`, or Frappe's `CodeCoverage` around the one process of a test shard) and evaluate the result in a separate `Coverage` job: total and per-file Python coverage in the job summary, patch coverage of the PR with [diff-cover](https://github.com/Bachmann1234/diff_cover), `coverage.xml` + `diff-cover.md/json` as artifact `coverage-<app>` (30 days). |
 | `coverage_fail_under` | string | `'85'` | Minimum patch coverage in percent for new or changed lines. |
 | `coverage_total_min` | string | `'80'` | Minimum total Python coverage of the app. Apps below it today can set a lower value in their own `with:` block until they catch up. |
 | `enforce_coverage` | boolean | `true` | When `true`, the `Coverage` job fails below `coverage_fail_under` or `coverage_total_min`. When `false` (report-only) a warning annotation is written instead. A PR with the label `skip-coverage` is never failed. |
